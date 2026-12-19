@@ -92,7 +92,7 @@ func serverBaseURLs(addr net.Addr) ([]string, error) {
 		return nil, err
 	}
 
-	baseURLs := []string{"http://localhost:" + port}
+	baseURLs := []string{":" + port}
 	addresses, err := net.InterfaceAddrs()
 	if err != nil {
 		return baseURLs, err
