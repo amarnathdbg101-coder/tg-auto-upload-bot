@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -32,5 +33,38 @@ func TestFormatCaption(t *testing.T) {
 	}
 	if !strings.Contains(res, "02:05") {
 		t.Errorf("duration replacement failed: %s", res)
+	}
+}
+
+func TestTaskControlsUnlockEngineBeforeBroadcast(t *testing.T) {
+	tests := []struct {
+		name   string
+		action func(*Engine) error
+		want   domain.TaskStatus
+	}{
+		{name: "pause", action: (*Engine).PauseTask, want: domain.StatusPaused},
+		{name: "resume", action: (*Engine).ResumeTask, want: domain.StatusRunning},
+		{name: "cancel", action: (*Engine).CancelTask, want: domain.StatusCancelled},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			eng := NewEngine(nil)
+			_, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			task := newActiveTask("task", domain.UploadTaskConfig{}, nil, nil, cancel, 0)
+			if tt.name == "resume" {
+				task.status = domain.StatusPaused
+				task.isPaused = true
+			}
+			eng.currentTask = task
+
+			if err := tt.action(eng); err != nil {
+				t.Fatalf("%s task: %v", tt.name, err)
+			}
+			if got := eng.GetProgress().Status; got != tt.want {
+				t.Fatalf("status = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }

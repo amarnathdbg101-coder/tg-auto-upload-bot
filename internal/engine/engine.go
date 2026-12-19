@@ -171,9 +171,8 @@ func (e *Engine) StartTask(cfg domain.UploadTaskConfig) (domain.TaskProgress, er
 // PauseTask pauses the active upload.
 func (e *Engine) PauseTask() error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-
 	if e.currentTask == nil || e.currentTask.status != domain.StatusRunning {
+		e.mu.Unlock()
 		return fmt.Errorf("no running task to pause")
 	}
 
@@ -192,9 +191,8 @@ func (e *Engine) PauseTask() error {
 // ResumeTask resumes a paused upload task.
 func (e *Engine) ResumeTask() error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-
 	if e.currentTask == nil || e.currentTask.status != domain.StatusPaused {
+		e.mu.Unlock()
 		return fmt.Errorf("no paused task to resume")
 	}
 
@@ -214,9 +212,8 @@ func (e *Engine) ResumeTask() error {
 // CancelTask cancels the active upload task.
 func (e *Engine) CancelTask() error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-
 	if e.currentTask == nil {
+		e.mu.Unlock()
 		return fmt.Errorf("no active task to cancel")
 	}
 
