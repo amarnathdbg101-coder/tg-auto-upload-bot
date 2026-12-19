@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"github.com/amarnathdbg101-coder/gox/concx"
 	"github.com/amarnathdbg101-coder/gox/httpx"
@@ -21,6 +20,12 @@ import (
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+
+	cfg, err := loadConfig()
+	if err != nil {
+		logger.Error("invalid server configuration", "err", err)
+		return
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -36,15 +41,15 @@ func main() {
 		mux,
 		mwx.Recover(mwx.WithRecoverLogger(logger)),
 		mwx.CORS(
-			mwx.WithAllowedOrigins("*"),
+			mwx.WithAllowedOrigins(cfg.CORSAllowedOrigins...),
 			mwx.WithAllowedMethods("GET", "POST", "PUT", "DELETE", "OPTIONS"),
 			mwx.WithAllowedHeaders("Content-Type", "Authorization"),
 		),
 		mwx.SecurityHeaders(),
 	)
 
-	httpServer := httpx.NewServer(":9000", handler,
-		httpx.WithReadTimeout(15*time.Second),
+	httpServer := httpx.NewServer(net.JoinHostPort(cfg.Host, cfg.Port), handler,
+		httpx.WithReadTimeout(cfg.ReadTimeout),
 		httpx.WithWriteTimeout(0), // Unlimited for SSE streaming
 	)
 
@@ -74,7 +79,7 @@ func main() {
 	<-ctx.Done()
 	logger.Info("shutting down server gracefully...")
 
-	if err := sd.Run(10 * time.Second); err != nil {
+	if err := sd.Run(cfg.ShutdownTimeout); err != nil {
 		logger.Error("graceful shutdown failed", "err", err)
 	} else {
 		logger.Info("server stopped cleanly")
