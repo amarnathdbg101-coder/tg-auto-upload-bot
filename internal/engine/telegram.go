@@ -1,0 +1,126 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"telegram_uploader_backend/internal/domain"
+)
+
+const telegramAPIBase = "https://api.telegram.org"
+
+func uploadTelegramFile(ctx context.Context, client *http.Client, apiBase, token, chatID string, item domain.FileItem, caption string) (int64, error) {
+	method, field := "sendDocument", "document"
+	switch item.FileType {
+	case "video":
+		method, field = "sendVideo", "video"
+	case "image":
+		method, field = "sendPhoto", "photo"
+	}
+
+	file, err := os.Open(item.FilePath)
+	if err != nil {
+		return 0, fmt.Errorf("open upload file: %w", err)
+	}
+	defer file.Close()
+
+	reader, writer := io.Pipe()
+	form := multipart.NewWriter(writer)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(apiBase, "/")+"/bot"+token+"/"+method, reader)
+	if err != nil {
+		_ = reader.Close()
+		_ = writer.Close()
+		return 0, fmt.Errorf("create Telegram upload request: %w", err)
+	}
+	req.Header.Set("Content-Type", form.FormDataContentType())
+
+	writeDone := make(chan error, 1)
+	go func() {
+		writeErr := form.WriteField("chat_id", chatID)
+		if writeErr == nil && caption != "" {
+			writeErr = form.WriteField("caption", caption)
+			if writeErr == nil {
+				writeErr = form.WriteField("parse_mode", "HTML")
+			}
+		}
+		if writeErr == nil && item.DurationSec > 0 {
+			writeErr = form.WriteField("duration", strconv.Itoa(item.DurationSec))
+		}
+		if writeErr == nil && item.Width > 0 {
+			writeErr = form.WriteField("width", strconv.Itoa(item.Width))
+		}
+		if writeErr == nil && item.Height > 0 {
+			writeErr = form.WriteField("height", strconv.Itoa(item.Height))
+		}
+		if writeErr == nil {
+			writeErr = writeMultipartFile(form, field, file)
+		}
+		if writeErr == nil && item.ThumbnailPath != "" {
+			var thumbnail *os.File
+			thumbnail, writeErr = os.Open(item.ThumbnailPath)
+			if writeErr == nil {
+				writeErr = writeMultipartFile(form, "thumbnail", thumbnail)
+				if closeErr := thumbnail.Close(); writeErr == nil {
+					writeErr = closeErr
+				}
+			}
+		}
+		if closeErr := form.Close(); writeErr == nil {
+			writeErr = closeErr
+		}
+		_ = writer.CloseWithError(writeErr)
+		writeDone <- writeErr
+	}()
+
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		_ = reader.CloseWithError(err)
+		<-writeDone
+		return 0, fmt.Errorf("send Telegram upload request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if err := <-writeDone; err != nil {
+		return 0, fmt.Errorf("write Telegram upload request: %w", err)
+	}
+
+	var result struct {
+		OK          bool   `json:"ok"`
+		Description string `json:"description"`
+		Result      struct {
+			MessageID int64 `json:"message_id"`
+		} `json:"result"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
+		return 0, fmt.Errorf("decode Telegram upload response: %w", err)
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices || !result.OK {
+		return 0, fmt.Errorf("Telegram upload failed (HTTP %d): %s", resp.StatusCode, result.Description)
+	}
+	if result.Result.MessageID == 0 {
+		return 0, fmt.Errorf("Telegram upload response did not include a message ID")
+	}
+	return result.Result.MessageID, nil
+}
+
+func writeMultipartFile(form *multipart.Writer, field string, file *os.File) error {
+	part, err := form.CreateFormFile(field, filepath.Base(file.Name()))
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(part, file); err != nil {
+		return fmt.Errorf("copy %s: %w", field, err)
+	}
+	return nil
+}

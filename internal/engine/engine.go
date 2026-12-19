@@ -4,14 +4,13 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/amarnathdbg101-coder/gox/tgx"
 
 	"telegram_uploader_backend/internal/domain"
 	"telegram_uploader_backend/internal/inspector"
@@ -31,7 +30,6 @@ type activeTask struct {
 	cfg        domain.UploadTaskConfig
 	items      []domain.FileItem
 	itemsMu    sync.RWMutex
-	tg         *tgx.Client
 	status     domain.TaskStatus
 	cancelFunc context.CancelFunc
 
@@ -47,12 +45,11 @@ type activeTask struct {
 	nextDelaySec  atomic.Int32
 }
 
-func newActiveTask(id string, cfg domain.UploadTaskConfig, items []domain.FileItem, tg *tgx.Client, cancel context.CancelFunc, totalBytes int64) *activeTask {
+func newActiveTask(id string, cfg domain.UploadTaskConfig, items []domain.FileItem, cancel context.CancelFunc, totalBytes int64) *activeTask {
 	t := &activeTask{
 		id:         id,
 		cfg:        cfg,
 		items:      items,
-		tg:         tg,
 		status:     domain.StatusRunning,
 		cancelFunc: cancel,
 		totalBytes: totalBytes,
@@ -149,16 +146,10 @@ func (e *Engine) StartTask(cfg domain.UploadTaskConfig) (domain.TaskProgress, er
 		return domain.TaskProgress{}, fmt.Errorf("folder scan failed: %w", err)
 	}
 
-	// 2. Initialize Telegram Client via tgx
-	tgClient, err := tgx.New(cfg.BotToken.Reveal())
-	if err != nil {
-		return domain.TaskProgress{}, fmt.Errorf("telegram bot init failed: %w", err)
-	}
-
 	taskCtx, cancel := context.WithCancel(context.Background())
 	taskID := fmt.Sprintf("task_%d", time.Now().Unix())
 
-	task := newActiveTask(taskID, cfg, items, tgClient, cancel, totalBytes)
+	task := newActiveTask(taskID, cfg, items, cancel, totalBytes)
 	e.currentTask = task
 
 	// Start background worker goroutine
@@ -366,14 +357,7 @@ func (e *Engine) uploadToTelegramWithRetry(ctx context.Context, task *activeTask
 		var msgID int64
 		var err error
 
-		switch item.FileType {
-		case "video":
-			msgID, err = task.tg.SendVideoFile(ctx, task.cfg.ChannelID, item.FilePath, item.ThumbnailPath, item.DurationSec, item.Width, item.Height, caption)
-		case "image":
-			msgID, err = task.tg.SendPhotoFile(ctx, task.cfg.ChannelID, item.FilePath, caption)
-		default:
-			msgID, err = task.tg.SendDocumentFile(ctx, task.cfg.ChannelID, item.FilePath, caption)
-		}
+		msgID, err = uploadTelegramFile(ctx, http.DefaultClient, telegramAPIBase, task.cfg.BotToken.Reveal(), task.cfg.ChannelID, *item, caption)
 
 		if err == nil {
 			return msgID, nil
@@ -381,7 +365,8 @@ func (e *Engine) uploadToTelegramWithRetry(ctx context.Context, task *activeTask
 
 		// Check for Telegram Rate Limit / Flood Wait in error message
 		errMsg := err.Error()
-		if strings.Contains(errMsg, "FLOOD_WAIT_") || strings.Contains(errMsg, "rate limited") {
+		lowerErrMsg := strings.ToLower(errMsg)
+		if strings.Contains(errMsg, "FLOOD_WAIT_") || strings.Contains(lowerErrMsg, "rate limited") || strings.Contains(lowerErrMsg, "too many requests") {
 			waitSec := 30
 			for _, field := range strings.Fields(errMsg) {
 				if n, parseErr := strconv.Atoi(strings.Trim(field, "():,")); parseErr == nil && n > 0 {

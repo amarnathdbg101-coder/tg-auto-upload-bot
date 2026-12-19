@@ -1,9 +1,0 @@
-# github.com/amarnathdbg101-coder/gox v0.2.4
-## explicit; go 1.26.5
-github.com/amarnathdbg101-coder/gox/authx
-github.com/amarnathdbg101-coder/gox/botx
-github.com/amarnathdbg101-coder/gox/concx
-github.com/amarnathdbg101-coder/gox/envx
-github.com/amarnathdbg101-coder/gox/httpx
-github.com/amarnathdbg101-coder/gox/mwx
-github.com/amarnathdbg101-coder/gox/tgx

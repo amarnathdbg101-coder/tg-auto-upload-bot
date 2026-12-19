@@ -2,6 +2,12 @@ package engine
 
 import (
 	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -36,6 +42,80 @@ func TestFormatCaption(t *testing.T) {
 	}
 }
 
+func TestUploadTelegramFileStreamsVideoAndMetadata(t *testing.T) {
+	dir := t.TempDir()
+	videoPath := filepath.Join(dir, "lesson.mp4")
+	thumbnailPath := filepath.Join(dir, "lesson.jpg")
+	if err := os.WriteFile(videoPath, []byte("video-data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(thumbnailPath, []byte("thumbnail-data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/bottest-token/sendVideo" {
+			t.Errorf("request path = %q", r.URL.Path)
+		}
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			t.Errorf("parse multipart form: %v", err)
+			http.Error(w, "bad multipart form", http.StatusBadRequest)
+			return
+		}
+		for key, want := range map[string]string{
+			"chat_id":    "@channel",
+			"caption":    "<b>Lesson</b>",
+			"parse_mode": "HTML",
+			"duration":   "42",
+			"width":      "1280",
+			"height":     "720",
+		} {
+			if got := r.FormValue(key); got != want {
+				t.Errorf("%s = %q, want %q", key, got, want)
+			}
+		}
+		for field, want := range map[string]string{
+			"video":     "video-data",
+			"thumbnail": "thumbnail-data",
+		} {
+			files := r.MultipartForm.File[field]
+			if len(files) != 1 {
+				t.Errorf("%s file count = %d, want 1", field, len(files))
+				continue
+			}
+			file, err := files[0].Open()
+			if err != nil {
+				t.Errorf("open %s multipart file: %v", field, err)
+				continue
+			}
+			data, err := io.ReadAll(file)
+			_ = file.Close()
+			if err != nil {
+				t.Errorf("read %s multipart file: %v", field, err)
+			} else if string(data) != want {
+				t.Errorf("%s data = %q, want %q", field, data, want)
+			}
+		}
+		_, _ = fmt.Fprint(w, `{"ok":true,"result":{"message_id":123}}`)
+	}))
+	defer server.Close()
+
+	messageID, err := uploadTelegramFile(context.Background(), server.Client(), server.URL, "test-token", "@channel", domain.FileItem{
+		FileType:      "video",
+		FilePath:      videoPath,
+		ThumbnailPath: thumbnailPath,
+		DurationSec:   42,
+		Width:         1280,
+		Height:        720,
+	}, "<b>Lesson</b>")
+	if err != nil {
+		t.Fatalf("uploadTelegramFile() error = %v", err)
+	}
+	if messageID != 123 {
+		t.Fatalf("message ID = %d, want 123", messageID)
+	}
+}
+
 func TestTaskControlsUnlockEngineBeforeBroadcast(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -52,7 +132,7 @@ func TestTaskControlsUnlockEngineBeforeBroadcast(t *testing.T) {
 			eng := NewEngine(nil)
 			_, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			task := newActiveTask("task", domain.UploadTaskConfig{}, nil, nil, cancel, 0)
+			task := newActiveTask("task", domain.UploadTaskConfig{}, nil, cancel, 0)
 			if tt.name == "resume" {
 				task.status = domain.StatusPaused
 				task.isPaused = true
