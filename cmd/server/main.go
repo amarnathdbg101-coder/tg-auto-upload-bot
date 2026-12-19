@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -52,10 +53,20 @@ func main() {
 		return httpServer.Shutdown(sCtx)
 	})
 
-	logger.Info("Telegram Bulk Uploader Backend started")
+	listener, err := net.Listen("tcp", httpServer.Addr)
+	if err != nil {
+		logger.Error("http server failed to start", "err", err)
+		return
+	}
+
+	baseURLs, err := serverBaseURLs(listener.Addr())
+	if err != nil {
+		logger.Warn("could not determine network base URLs", "err", err)
+	}
+	logger.Info("Telegram Bulk Uploader Backend started", "base_urls", baseURLs)
 
 	go func() {
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("http server failed", "err", err)
 		}
 	}()
@@ -68,4 +79,27 @@ func main() {
 	} else {
 		logger.Info("server stopped cleanly")
 	}
+}
+
+func serverBaseURLs(addr net.Addr) ([]string, error) {
+	_, port, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return nil, err
+	}
+
+	baseURLs := []string{"http://localhost:" + port}
+	addresses, err := net.InterfaceAddrs()
+	if err != nil {
+		return baseURLs, err
+	}
+
+	for _, address := range addresses {
+		ipNet, ok := address.(*net.IPNet)
+		if !ok || ipNet.IP.IsLoopback() || ipNet.IP.IsUnspecified() {
+			continue
+		}
+		baseURLs = append(baseURLs, "http://"+net.JoinHostPort(ipNet.IP.String(), port))
+	}
+
+	return baseURLs, nil
 }

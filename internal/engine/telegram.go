@@ -51,19 +51,19 @@ func uploadTelegramFile(ctx context.Context, client *http.Client, apiBase, token
 				writeErr = form.WriteField("parse_mode", "HTML")
 			}
 		}
-		if writeErr == nil && item.DurationSec > 0 {
+		if writeErr == nil && method == "sendVideo" && item.DurationSec > 0 {
 			writeErr = form.WriteField("duration", strconv.Itoa(item.DurationSec))
 		}
-		if writeErr == nil && item.Width > 0 {
+		if writeErr == nil && method == "sendVideo" && item.Width > 0 {
 			writeErr = form.WriteField("width", strconv.Itoa(item.Width))
 		}
-		if writeErr == nil && item.Height > 0 {
+		if writeErr == nil && method == "sendVideo" && item.Height > 0 {
 			writeErr = form.WriteField("height", strconv.Itoa(item.Height))
 		}
 		if writeErr == nil {
 			writeErr = writeMultipartFile(form, field, file)
 		}
-		if writeErr == nil && item.ThumbnailPath != "" {
+		if writeErr == nil && method == "sendVideo" && item.ThumbnailPath != "" {
 			var thumbnail *os.File
 			thumbnail, writeErr = os.Open(item.ThumbnailPath)
 			if writeErr == nil {
