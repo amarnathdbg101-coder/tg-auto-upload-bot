@@ -36,18 +36,18 @@ type UploadTaskConfig struct {
 	StartSerial     int         `json:"start_serial"`     // e.g. 1
 	PaddingDigits   int         `json:"padding_digits"`   // e.g. 2 -> "01", "02"
 	DelaySeconds    int         `json:"delay_seconds"`    // default 10 seconds
-	CaptionTemplate string      `json:"caption_template"` // e.g. "🎥 {title}\n📁 {file_name}\n⚡ Auto Uploaded"
+	CaptionTemplate string      `json:"caption_template"` // e.g. "🎥 {title}\n📁 {file_name}"
 	FolderPath      string      `json:"folder_path"`      // e.g. "/sdcard/Download/python_course"
 }
 
 // FileItem represents a single video/image/document file in the batch.
 type FileItem struct {
 	Index         int        `json:"index"`
-	SerialNo      string     `json:"serial_no"`      // e.g. "01"
-	Title         string     `json:"title"`          // e.g. "Python Course - 01 - Intro"
+	SerialNo      string     `json:"serial_no"` // e.g. "01"
+	Title         string     `json:"title"`     // e.g. "Python Course - 01 - Intro"
 	FilePath      string     `json:"file_path"`
 	FileName      string     `json:"file_name"`
-	FileType      string     `json:"file_type"`      // "video", "image", "document"
+	FileType      string     `json:"file_type"` // "video", "image", "document"
 	SizeBytes     int64      `json:"size_bytes"`
 	DurationSec   int        `json:"duration_sec"`   // video duration
 	Width         int        `json:"width"`          // video/image width

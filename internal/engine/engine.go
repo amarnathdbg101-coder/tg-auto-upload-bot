@@ -408,7 +408,7 @@ func (e *Engine) uploadToTelegramWithRetry(ctx context.Context, task *activeTask
 
 func (e *Engine) formatCaption(tmpl string, item *domain.FileItem) string {
 	if tmpl == "" {
-		tmpl = "🎬 <b>{title}</b>\n📁 <code>{file_name}</code>\n⚡ <i>Auto-Uploaded</i>"
+		tmpl = "🎬 <b>{title}</b>\n📁 <code>{file_name}</code>"
 	}
 
 	sizeMB := fmt.Sprintf("%.2f MB", float64(item.SizeBytes)/(1024*1024))
