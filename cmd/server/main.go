@@ -43,7 +43,7 @@ func main() {
 		mwx.SecurityHeaders(),
 	)
 
-	httpServer := httpx.NewServer(":8090", handler,
+	httpServer := httpx.NewServer(":9000", handler,
 		httpx.WithReadTimeout(15*time.Second),
 		httpx.WithWriteTimeout(0), // Unlimited for SSE streaming
 	)
