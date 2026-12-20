@@ -17,6 +17,17 @@ import (
 
 const telegramAPIBase = "https://api.telegram.org"
 
+// floodWaitError represents a Telegram Bot API HTTP 429 rate-limit error
+// with the exact retry_after duration in seconds.
+type floodWaitError struct {
+	RetryAfter int
+	Message    string
+}
+
+func (e *floodWaitError) Error() string {
+	return e.Message
+}
+
 func uploadTelegramFile(ctx context.Context, client *http.Client, apiBase, token, chatID string, item domain.FileItem, caption string) (int64, error) {
 	method, field := "sendDocument", "document"
 	switch item.FileType {
@@ -97,13 +108,27 @@ func uploadTelegramFile(ctx context.Context, client *http.Client, apiBase, token
 
 	var result struct {
 		OK          bool   `json:"ok"`
+		ErrorCode   int    `json:"error_code"`
 		Description string `json:"description"`
-		Result      struct {
+		Parameters  struct {
+			RetryAfter int `json:"retry_after"`
+		} `json:"parameters"`
+		Result struct {
 			MessageID int64 `json:"message_id"`
 		} `json:"result"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
 		return 0, fmt.Errorf("decode Telegram upload response: %w", err)
+	}
+	if resp.StatusCode == http.StatusTooManyRequests || result.ErrorCode == http.StatusTooManyRequests {
+		waitSec := result.Parameters.RetryAfter
+		if waitSec <= 0 {
+			waitSec = 30
+		}
+		return 0, &floodWaitError{
+			RetryAfter: waitSec,
+			Message:    fmt.Sprintf("Telegram rate limit (retry after %ds): %s", waitSec, result.Description),
+		}
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices || !result.OK {
 		return 0, fmt.Errorf("Telegram upload failed (HTTP %d): %s", resp.StatusCode, result.Description)

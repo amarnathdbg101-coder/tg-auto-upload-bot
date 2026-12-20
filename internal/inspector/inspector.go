@@ -20,11 +20,12 @@ import (
 func ExtensionToType(ext string) string {
 	ext = strings.ToLower(strings.TrimPrefix(ext, "."))
 	switch ext {
-	case "mp4", "mkv", "avi", "mov", "webm", "flv", "m4v", "3gp", "ts":
+	case "mp4", "mkv", "avi", "mov", "webm", "flv", "m4v", "3gp", "ts", "wmv", "m2ts", "ogv":
 		return "video"
-	case "jpg", "jpeg", "png", "webp", "gif", "bmp":
+	case "jpg", "jpeg", "png", "webp", "gif", "bmp", "tiff", "heic", "svg":
 		return "image"
 	default:
+		// Any other file type: csv, xlsx, pdf, zip, txt, docx, json, etc. -> document
 		return "document"
 	}
 }
@@ -39,7 +40,7 @@ func ScanFolder(cfg domain.UploadTaskConfig) ([]domain.FileItem, int64, error) {
 	var rawPaths []string
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || strings.HasPrefix(name, ".") {
+		if entry.IsDir() || strings.HasPrefix(name, ".") || strings.HasSuffix(strings.ToLower(name), ".thumb.jpg") {
 			continue
 		}
 		rawPaths = append(rawPaths, filepath.Join(cfg.FolderPath, name))
@@ -118,9 +119,10 @@ func ScanFolder(cfg domain.UploadTaskConfig) ([]domain.FileItem, int64, error) {
 
 // InspectVideoFFmpeg extracts duration, width, height, and thumbnail frame if ffmpeg is installed.
 func InspectVideoFFmpeg(videoPath string) (durationSec int, width int, height int, thumbPath string) {
-	// 1. Try ffprobe for metadata
+	// 1. Try ffprobe for metadata (primary video stream only)
 	cmd := exec.Command("ffprobe",
 		"-v", "error",
+		"-select_streams", "v:0",
 		"-show_entries", "format=duration:stream=width,height",
 		"-of", "csv=p=0",
 		videoPath,
@@ -152,19 +154,27 @@ func InspectVideoFFmpeg(videoPath string) (durationSec int, width int, height in
 		height = 720
 	}
 
-	// 2. Generate video thumbnail frame
-	thumbFile := videoPath + ".thumb.jpg"
-	thumbCmd := exec.Command("ffmpeg",
-		"-y",
-		"-ss", "00:00:01",
-		"-i", videoPath,
-		"-vframes", "1",
-		"-q:v", "2",
-		thumbFile,
-	)
-	if err := thumbCmd.Run(); err == nil {
-		if _, err := os.Stat(thumbFile); err == nil {
-			thumbPath = thumbFile
+	// 2. Generate video thumbnail frame in OS temp dir (never pollute source folder)
+	tmpFile, err := os.CreateTemp("", "tg_thumb_*.jpg")
+	if err == nil {
+		thumbFile := tmpFile.Name()
+		_ = tmpFile.Close()
+		thumbCmd := exec.Command("ffmpeg",
+			"-y",
+			"-ss", "00:00:01",
+			"-i", videoPath,
+			"-vframes", "1",
+			"-q:v", "2",
+			thumbFile,
+		)
+		if err := thumbCmd.Run(); err == nil {
+			if info, err := os.Stat(thumbFile); err == nil && info.Size() > 0 {
+				thumbPath = thumbFile
+			} else {
+				_ = os.Remove(thumbFile)
+			}
+		} else {
+			_ = os.Remove(thumbFile)
 		}
 	}
 

@@ -8,5 +8,5 @@ services:
       - "8090:8090"
     environment:
       - PORT=8090
-      - BIND_ADDR=0.0.0.0
+      - HOST=0.0.0.0
     restart: always

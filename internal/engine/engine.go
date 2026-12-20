@@ -2,11 +2,12 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"html"
 	"log/slog"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -118,15 +119,8 @@ func (e *Engine) broadcastProgress(prog domain.TaskProgress) {
 	}
 }
 
-// StartTask scans the folder, initializes tgx client, and starts background uploads.
+// StartTask scans the folder and starts background uploads.
 func (e *Engine) StartTask(cfg domain.UploadTaskConfig) (domain.TaskProgress, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	if e.currentTask != nil && (e.currentTask.status == domain.StatusRunning || e.currentTask.status == domain.StatusPaused) {
-		return domain.TaskProgress{}, fmt.Errorf("an upload task is already active")
-	}
-
 	if cfg.BotToken.Reveal() == "" {
 		return domain.TaskProgress{}, fmt.Errorf("bot_token cannot be empty")
 	}
@@ -136,14 +130,27 @@ func (e *Engine) StartTask(cfg domain.UploadTaskConfig) (domain.TaskProgress, er
 	if cfg.FolderPath == "" {
 		return domain.TaskProgress{}, fmt.Errorf("folder_path cannot be empty")
 	}
-	if cfg.DelaySeconds <= 0 {
-		cfg.DelaySeconds = 10 // 10 seconds default pacing
+	if cfg.DelaySeconds < 0 {
+		cfg.DelaySeconds = 10
 	}
 
-	// 1. Scan and inspect files in folder
+	e.mu.RLock()
+	alreadyActive := e.currentTask != nil && (e.currentTask.status == domain.StatusRunning || e.currentTask.status == domain.StatusPaused)
+	e.mu.RUnlock()
+	if alreadyActive {
+		return domain.TaskProgress{}, fmt.Errorf("an upload task is already active")
+	}
+
+	// Scan and inspect files outside engine lock so SSE/health stay responsive
 	items, totalBytes, err := inspector.ScanFolder(cfg)
 	if err != nil {
 		return domain.TaskProgress{}, fmt.Errorf("folder scan failed: %w", err)
+	}
+
+	e.mu.Lock()
+	if e.currentTask != nil && (e.currentTask.status == domain.StatusRunning || e.currentTask.status == domain.StatusPaused) {
+		e.mu.Unlock()
+		return domain.TaskProgress{}, fmt.Errorf("an upload task is already active")
 	}
 
 	taskCtx, cancel := context.WithCancel(context.Background())
@@ -156,6 +163,9 @@ func (e *Engine) StartTask(cfg domain.UploadTaskConfig) (domain.TaskProgress, er
 	go e.runWorker(taskCtx, task)
 
 	prog := e.buildProgressLocked(task)
+	e.mu.Unlock()
+
+	e.broadcastProgress(prog)
 	return prog, nil
 }
 
@@ -325,7 +335,7 @@ func (e *Engine) runWorker(ctx context.Context, task *activeTask) {
 
 		e.broadcastCurrentProgress(task)
 
-		// 10-Second Pacing Delay between files (with countdown SSE update every 1s)
+		// Pacing delay between files (with countdown SSE update every 1s, instant cancel)
 		if i < len(task.items)-1 && ctx.Err() == nil {
 			delay := task.cfg.DelaySeconds
 			for d := delay; d > 0; d-- {
@@ -335,16 +345,34 @@ func (e *Engine) runWorker(ctx context.Context, task *activeTask) {
 				}
 				task.nextDelaySec.Store(int32(d))
 				e.broadcastCurrentProgress(task)
-				time.Sleep(1 * time.Second)
+				if !sleepWithContext(ctx, 1*time.Second) {
+					e.setTaskStatus(task, domain.StatusCancelled)
+					return
+				}
 			}
 			task.nextDelaySec.Store(0)
 		}
 	}
 
+	if ctx.Err() != nil {
+		e.setTaskStatus(task, domain.StatusCancelled)
+		return
+	}
 	if int(task.failed.Load()) == len(task.items) && len(task.items) > 0 {
 		e.setTaskStatus(task, domain.StatusFailed)
 	} else {
 		e.setTaskStatus(task, domain.StatusCompleted)
+	}
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 
@@ -354,33 +382,33 @@ func (e *Engine) uploadToTelegramWithRetry(ctx context.Context, task *activeTask
 			return 0, ctx.Err()
 		}
 
-		var msgID int64
-		var err error
-
-		msgID, err = uploadTelegramFile(ctx, http.DefaultClient, telegramAPIBase, task.cfg.BotToken.Reveal(), task.cfg.ChannelID, *item, caption)
-
+		msgID, err := uploadTelegramFile(ctx, http.DefaultClient, telegramAPIBase, task.cfg.BotToken.Reveal(), task.cfg.ChannelID, *item, caption)
 		if err == nil {
 			return msgID, nil
 		}
 
-		// Check for Telegram Rate Limit / Flood Wait in error message
-		errMsg := err.Error()
-		lowerErrMsg := strings.ToLower(errMsg)
-		if strings.Contains(errMsg, "FLOOD_WAIT_") || strings.Contains(lowerErrMsg, "rate limited") || strings.Contains(lowerErrMsg, "too many requests") {
-			waitSec := 30
-			for _, field := range strings.Fields(errMsg) {
-				if n, parseErr := strconv.Atoi(strings.Trim(field, "():,")); parseErr == nil && n > 0 {
-					waitSec = n
-					break
-				}
+		// Handle Telegram Bot API HTTP 429 flood-wait with exact retry_after seconds
+		var fwErr *floodWaitError
+		if errors.As(err, &fwErr) {
+			waitSec := fwErr.RetryAfter
+			if waitSec <= 0 {
+				waitSec = 30
 			}
 			e.logger.Warn("telegram rate limit detected, pausing", "wait_sec", waitSec)
-			time.Sleep(time.Duration(waitSec) * time.Second)
+			if !sleepWithContext(ctx, time.Duration(waitSec)*time.Second) {
+				return 0, ctx.Err()
+			}
 			continue
 		}
 
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+
 		if attempt < 3 {
-			time.Sleep(3 * time.Second)
+			if !sleepWithContext(ctx, 3*time.Second) {
+				return 0, ctx.Err()
+			}
 		} else {
 			return 0, err
 		}
@@ -396,9 +424,10 @@ func (e *Engine) formatCaption(tmpl string, item *domain.FileItem) string {
 	sizeMB := fmt.Sprintf("%.2f MB", float64(item.SizeBytes)/(1024*1024))
 	durStr := fmt.Sprintf("%02d:%02d", item.DurationSec/60, item.DurationSec%60)
 
-	res := strings.ReplaceAll(tmpl, "{title}", item.Title)
-	res = strings.ReplaceAll(res, "{serial_no}", item.SerialNo)
-	res = strings.ReplaceAll(res, "{file_name}", item.FileName)
+	// Escape HTML special characters in dynamic values so Telegram HTML parse_mode never fails
+	res := strings.ReplaceAll(tmpl, "{title}", html.EscapeString(item.Title))
+	res = strings.ReplaceAll(res, "{serial_no}", html.EscapeString(item.SerialNo))
+	res = strings.ReplaceAll(res, "{file_name}", html.EscapeString(item.FileName))
 	res = strings.ReplaceAll(res, "{file_size}", sizeMB)
 	res = strings.ReplaceAll(res, "{duration}", durStr)
 	return res

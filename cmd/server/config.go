@@ -9,7 +9,7 @@ import (
 
 type serverConfig struct {
 	Host               string        `env:"HOST" default:""`
-	Port               string        `env:"PORT" default:"9000"`
+	Port               string        `env:"PORT" default:"8090"`
 	ReadTimeout        time.Duration `env:"READ_TIMEOUT" default:"15s"`
 	ShutdownTimeout    time.Duration `env:"SHUTDOWN_TIMEOUT" default:"10s"`
 	CORSAllowedOrigins []string      `env:"CORS_ALLOWED_ORIGINS" default:"*"`

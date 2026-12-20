@@ -1,10 +1,53 @@
 package domain
 
 import (
+	"encoding/json"
+	"log/slog"
 	"time"
 
 	"github.com/amarnathdbg101-coder/gox/envx"
 )
+
+// SecretString wraps envx.Secret so JSON string payloads (like bot_token from Flutter)
+// can be decoded cleanly while staying redacted in logs and JSON output.
+type SecretString struct {
+	inner envx.Secret
+}
+
+// NewSecretString creates a SecretString from a plain string value.
+func NewSecretString(val string) SecretString {
+	return SecretString{inner: envx.NewSecret(val)}
+}
+
+// UnmarshalJSON decodes a JSON string into a SecretString.
+func (s *SecretString) UnmarshalJSON(data []byte) error {
+	var raw string
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	s.inner = envx.NewSecret(raw)
+	return nil
+}
+
+// MarshalJSON always redacts the secret value in JSON responses.
+func (s SecretString) MarshalJSON() ([]byte, error) {
+	return s.inner.MarshalJSON()
+}
+
+// Reveal returns the raw underlying secret value.
+func (s SecretString) Reveal() string {
+	return s.inner.Reveal()
+}
+
+// String returns a redacted placeholder to avoid accidental leaks.
+func (s SecretString) String() string {
+	return s.inner.String()
+}
+
+// LogValue ensures structured slog output never leaks the secret.
+func (s SecretString) LogValue() slog.Value {
+	return s.inner.LogValue()
+}
 
 // TaskStatus defines the lifecycle status of an upload job.
 type TaskStatus string
@@ -30,14 +73,14 @@ const (
 
 // UploadTaskConfig holds the setup configuration passed from Flutter UI before starting.
 type UploadTaskConfig struct {
-	BotToken        envx.Secret `json:"bot_token"`
-	ChannelID       string      `json:"channel_id"`       // e.g. "-1001234567890" or "@channel"
-	BaseName        string      `json:"base_name"`        // e.g. "Python Course"
-	StartSerial     int         `json:"start_serial"`     // e.g. 1
-	PaddingDigits   int         `json:"padding_digits"`   // e.g. 2 -> "01", "02"
-	DelaySeconds    int         `json:"delay_seconds"`    // default 10 seconds
-	CaptionTemplate string      `json:"caption_template"` // e.g. "🎥 {title}\n📁 {file_name}"
-	FolderPath      string      `json:"folder_path"`      // e.g. "/sdcard/Download/python_course"
+	BotToken        SecretString `json:"bot_token"`
+	ChannelID       string       `json:"channel_id"`       // e.g. "-1001234567890" or "@channel"
+	BaseName        string       `json:"base_name"`        // e.g. "Python Course"
+	StartSerial     int          `json:"start_serial"`     // e.g. 1
+	PaddingDigits   int          `json:"padding_digits"`   // e.g. 2 -> "01", "02"
+	DelaySeconds    int          `json:"delay_seconds"`    // default 10 seconds
+	CaptionTemplate string       `json:"caption_template"` // e.g. "🎥 {title}\n📁 {file_name}"
+	FolderPath      string       `json:"folder_path"`      // e.g. "/opt/media/python_course"
 }
 
 // FileItem represents a single video/image/document file in the batch.

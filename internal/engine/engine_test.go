@@ -2,6 +2,8 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -146,5 +148,68 @@ func TestTaskControlsUnlockEngineBeforeBroadcast(t *testing.T) {
 				t.Fatalf("status = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestUploadTaskConfigBotTokenUnmarshalAndRedact(t *testing.T) {
+	raw := `{"bot_token":"12345:SECRET-TOKEN","channel_id":"@ch","folder_path":"/tmp"}`
+	var cfg domain.UploadTaskConfig
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		t.Fatalf("json.Unmarshal failed: %v", err)
+	}
+	if got := cfg.BotToken.Reveal(); got != "12345:SECRET-TOKEN" {
+		t.Fatalf("Reveal() = %q, want %q", got, "12345:SECRET-TOKEN")
+	}
+	out, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	if strings.Contains(string(out), "12345:SECRET-TOKEN") {
+		t.Fatalf("marshaled JSON leaked bot token: %s", string(out))
+	}
+}
+
+func TestUploadTelegramFileFloodWaitUsesRetryAfter(t *testing.T) {
+	dir := t.TempDir()
+	docPath := filepath.Join(dir, "notes.txt")
+	if err := os.WriteFile(docPath, []byte("hello"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = fmt.Fprint(w, `{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 12","parameters":{"retry_after":12}}`)
+	}))
+	defer server.Close()
+
+	_, err := uploadTelegramFile(context.Background(), server.Client(), server.URL, "tok", "@ch", domain.FileItem{
+		FileType: "document",
+		FilePath: docPath,
+	}, "hi")
+	if err == nil {
+		t.Fatal("expected floodWaitError, got nil")
+	}
+	var fwErr *floodWaitError
+	if !errors.As(err, &fwErr) {
+		t.Fatalf("expected *floodWaitError, got %T: %v", err, err)
+	}
+	if fwErr.RetryAfter != 12 {
+		t.Fatalf("RetryAfter = %d, want 12", fwErr.RetryAfter)
+	}
+}
+
+func TestFormatCaptionEscapesHTML(t *testing.T) {
+	eng := NewEngine(nil)
+	item := &domain.FileItem{
+		Title:    "C++ & Go <Basics>",
+		SerialNo: "01",
+		FileName: "a&b<1>.mp4",
+	}
+	res := eng.formatCaption("<b>{title}</b> <code>{file_name}</code>", item)
+	if !strings.Contains(res, "C++ &amp; Go &lt;Basics&gt;") {
+		t.Fatalf("title not HTML-escaped: %s", res)
+	}
+	if !strings.Contains(res, "a&amp;b&lt;1&gt;.mp4") {
+		t.Fatalf("file_name not HTML-escaped: %s", res)
 	}
 }

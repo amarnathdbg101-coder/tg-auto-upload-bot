@@ -69,10 +69,11 @@ func (s *Server) handleListFolders(w http.ResponseWriter, r *http.Request) {
 
 	folders := make([]map[string]string, 0)
 	for _, entry := range entries {
-		if entry.IsDir() && entry.Name()[0] != '.' {
+		name := entry.Name()
+		if entry.IsDir() && name != "" && name[0] != '.' {
 			folders = append(folders, map[string]string{
-				"name": entry.Name(),
-				"path": filepath.Join(currentPath, entry.Name()),
+				"name": name,
+				"path": filepath.Join(currentPath, name),
 			})
 		}
 	}
@@ -113,6 +114,13 @@ func (s *Server) handleScanFiles(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		httpx.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
+	}
+	// Clean up temp thumbnails generated only for preview scans
+	for i := range items {
+		if items[i].ThumbnailPath != "" {
+			_ = os.Remove(items[i].ThumbnailPath)
+			items[i].ThumbnailPath = ""
+		}
 	}
 
 	sizeMB := fmt.Sprintf("%.2f MB", float64(totalBytes)/(1024*1024))
