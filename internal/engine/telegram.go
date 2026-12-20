@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"telegram_uploader_backend/internal/domain"
 )
@@ -26,6 +28,41 @@ type floodWaitError struct {
 
 func (e *floodWaitError) Error() string {
 	return e.Message
+}
+
+// UploadSingleFile uploads one file to Telegram with HTTP 429 flood-wait retries.
+// Used by the streaming POST /api/upload/file endpoint for phone-to-VPS uploads.
+func UploadSingleFile(ctx context.Context, token, chatID string, item domain.FileItem, caption string) (int64, error) {
+	for attempt := 1; attempt <= 3; attempt++ {
+		msgID, err := uploadTelegramFile(ctx, http.DefaultClient, telegramAPIBase, token, chatID, item, caption)
+		if err == nil {
+			return msgID, nil
+		}
+
+		var fwErr *floodWaitError
+		if errors.As(err, &fwErr) {
+			waitSec := fwErr.RetryAfter
+			if waitSec <= 0 {
+				waitSec = 30
+			}
+			if !sleepWithContext(ctx, time.Duration(waitSec)*time.Second) {
+				return 0, ctx.Err()
+			}
+			continue
+		}
+
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		if attempt < 3 {
+			if !sleepWithContext(ctx, 3*time.Second) {
+				return 0, ctx.Err()
+			}
+			continue
+		}
+		return 0, err
+	}
+	return 0, fmt.Errorf("upload failed after 3 attempts")
 }
 
 func uploadTelegramFile(ctx context.Context, client *http.Client, apiBase, token, chatID string, item domain.FileItem, caption string) (int64, error) {

@@ -3,10 +3,12 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/amarnathdbg101-coder/gox/httpx"
 
@@ -31,6 +33,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/folders", s.handleListFolders)
 	mux.HandleFunc("POST /api/files/scan", s.handleScanFiles)
 	mux.HandleFunc("POST /api/upload/start", s.handleStartUpload)
+	mux.HandleFunc("POST /api/upload/file", s.handleUploadSingleFile)
 	mux.HandleFunc("POST /api/upload/pause", s.handlePauseUpload)
 	mux.HandleFunc("POST /api/upload/resume", s.handleResumeUpload)
 	mux.HandleFunc("POST /api/upload/cancel", s.handleCancelUpload)
@@ -146,6 +149,139 @@ func (s *Server) handleStartUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	httpx.WriteJSON(w, http.StatusOK, prog)
+}
+
+// handleUploadSingleFile streams a multipart file uploaded from a phone/device
+// to a temporary disk file (keeping RAM usage low on small VPS instances),
+// inspects media metadata, and forwards it to the target Telegram channel.
+func (s *Server) handleUploadSingleFile(w http.ResponseWriter, r *http.Request) {
+	mr, err := r.MultipartReader()
+	if err != nil {
+		httpx.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "expected multipart/form-data request: " + err.Error()})
+		return
+	}
+
+	var botToken, channelID, caption, fileName, fileType, tmpPath string
+	var fileSize int64
+	defer func() {
+		if tmpPath != "" {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			httpx.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "read multipart part failed: " + err.Error()})
+			return
+		}
+
+		name := part.FormName()
+		if name == "file" {
+			if part.FileName() != "" && fileName == "" {
+				fileName = filepath.Base(part.FileName())
+			}
+			ext := filepath.Ext(fileName)
+			tmpFile, err := os.CreateTemp("", "tg_upload_*"+ext)
+			if err != nil {
+				_ = part.Close()
+				httpx.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "create temp upload file failed: " + err.Error()})
+				return
+			}
+			tmpPath = tmpFile.Name()
+			written, copyErr := io.Copy(tmpFile, part)
+			closeErr := tmpFile.Close()
+			_ = part.Close()
+			if copyErr != nil {
+				httpx.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "save uploaded file failed: " + copyErr.Error()})
+				return
+			}
+			if closeErr != nil {
+				httpx.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "close temp file failed: " + closeErr.Error()})
+				return
+			}
+			fileSize = written
+			continue
+		}
+
+		buf, readErr := io.ReadAll(io.LimitReader(part, 64<<10))
+		_ = part.Close()
+		if readErr != nil {
+			httpx.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "read form field failed: " + readErr.Error()})
+			return
+		}
+		val := strings.TrimSpace(string(buf))
+		switch name {
+		case "bot_token":
+			botToken = val
+		case "channel_id":
+			channelID = val
+		case "caption":
+			caption = string(buf)
+		case "file_name":
+			if val != "" {
+				fileName = filepath.Base(val)
+			}
+		case "file_type":
+			fileType = strings.ToLower(val)
+		}
+	}
+
+	if botToken == "" {
+		httpx.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "bot_token is required"})
+		return
+	}
+	if channelID == "" {
+		httpx.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "channel_id is required"})
+		return
+	}
+	if tmpPath == "" {
+		httpx.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "file part is required"})
+		return
+	}
+
+	if fileType == "" {
+		fileType = inspector.ExtensionToType(filepath.Ext(fileName))
+	}
+
+	item := domain.FileItem{
+		FilePath:  tmpPath,
+		FileName:  fileName,
+		FileType:  fileType,
+		SizeBytes: fileSize,
+	}
+
+	if fileType == "video" {
+		dur, wPx, hPx, thumb := inspector.InspectVideoFFmpeg(tmpPath)
+		item.DurationSec = dur
+		item.Width = wPx
+		item.Height = hPx
+		item.ThumbnailPath = thumb
+		if thumb != "" {
+			defer func() { _ = os.Remove(thumb) }()
+		}
+	} else if fileType == "image" {
+		wPx, hPx := inspector.InspectImageDimensions(tmpPath)
+		item.Width = wPx
+		item.Height = hPx
+	}
+
+	msgID, err := engine.UploadSingleFile(r.Context(), botToken, channelID, item, caption)
+	if err != nil {
+		httpx.WriteJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"message_id": msgID,
+		"file_name":  fileName,
+		"file_type":  fileType,
+		"size_bytes": fileSize,
+	})
 }
 
 func (s *Server) handlePauseUpload(w http.ResponseWriter, _ *http.Request) {

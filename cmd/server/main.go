@@ -49,9 +49,10 @@ func main() {
 	)
 
 	httpServer := httpx.NewServer(net.JoinHostPort(cfg.Host, cfg.Port), handler,
-		httpx.WithReadTimeout(cfg.ReadTimeout),
+		httpx.WithReadTimeout(0),  // Unlimited body read for large mobile video uploads
 		httpx.WithWriteTimeout(0), // Unlimited for SSE streaming
 	)
+	httpServer.ReadHeaderTimeout = cfg.ReadTimeout
 
 	sd := concx.NewShutdown()
 	sd.Register("http_server", func(sCtx context.Context) error {
