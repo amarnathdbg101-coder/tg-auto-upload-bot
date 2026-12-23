@@ -213,3 +213,90 @@ func TestFormatCaptionEscapesHTML(t *testing.T) {
 		t.Fatalf("file_name not HTML-escaped: %s", res)
 	}
 }
+
+func TestUploadTelegramFilePreservesOriginalQualityAndFilename(t *testing.T) {
+	tests := []struct {
+		name        string
+		tempName    string
+		displayName string
+		fileType    string
+		payload     string
+	}{
+		{
+			name:        "image sent uncompressed as document",
+			tempName:    "tg_upload_123456.png",
+			displayName: "notes_screenshot.png",
+			fileType:    "image",
+			payload:     "raw-lossless-png-bytes",
+		},
+		{
+			name:        "zip preserves real filename",
+			tempName:    "tg_upload_999999.zip",
+			displayName: "course_resources.zip",
+			fileType:    "document",
+			payload:     "PK-zip-bytes",
+		},
+		{
+			name:        "txt preserves real filename even when temp has no extension",
+			tempName:    "tg_upload_888888",
+			displayName: "lecture_notes.txt",
+			fileType:    "document",
+			payload:     "hello plain text",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			tmpPath := filepath.Join(dir, tt.tempName)
+			if err := os.WriteFile(tmpPath, []byte(tt.payload), 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/bottest-token/sendDocument" {
+					t.Errorf("request path = %q, want /bottest-token/sendDocument", r.URL.Path)
+				}
+				if err := r.ParseMultipartForm(1 << 20); err != nil {
+					t.Errorf("parse multipart: %v", err)
+					http.Error(w, "bad form", http.StatusBadRequest)
+					return
+				}
+				files := r.MultipartForm.File["document"]
+				if len(files) != 1 {
+					t.Errorf("document count = %d, want 1", len(files))
+					return
+				}
+				if files[0].Filename != tt.displayName {
+					t.Errorf("uploaded filename = %q, want %q", files[0].Filename, tt.displayName)
+				}
+				f, err := files[0].Open()
+				if err != nil {
+					t.Errorf("open uploaded file: %v", err)
+					return
+				}
+				data, err := io.ReadAll(f)
+				_ = f.Close()
+				if err != nil {
+					t.Errorf("read uploaded file: %v", err)
+				} else if string(data) != tt.payload {
+					t.Errorf("uploaded payload = %q, want %q", string(data), tt.payload)
+				}
+				_, _ = fmt.Fprint(w, `{"ok":true,"result":{"message_id":456}}`)
+			}))
+			defer srv.Close()
+
+			msgID, err := uploadTelegramFile(context.Background(), srv.Client(), srv.URL, "test-token", "@channel", domain.FileItem{
+				FileType: tt.fileType,
+				FilePath: tmpPath,
+				FileName: tt.displayName,
+			}, "")
+			if err != nil {
+				t.Fatalf("uploadTelegramFile() error = %v", err)
+			}
+			if msgID != 456 {
+				t.Fatalf("message ID = %d, want 456", msgID)
+			}
+		})
+	}
+}

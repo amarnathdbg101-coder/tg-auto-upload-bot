@@ -66,12 +66,17 @@ func UploadSingleFile(ctx context.Context, token, chatID string, item domain.Fil
 }
 
 func uploadTelegramFile(ctx context.Context, client *http.Client, apiBase, token, chatID string, item domain.FileItem, caption string) (int64, error) {
+	// Only videos use sendVideo (for inline streaming + metadata).
+	// Images, zip, txt, pdf, and all other files MUST use sendDocument:
+	// Telegram's sendPhoto aggressively re-compresses & downscales images, making text unreadable.
 	method, field := "sendDocument", "document"
-	switch item.FileType {
-	case "video":
+	if item.FileType == "video" {
 		method, field = "sendVideo", "video"
-	case "image":
-		method, field = "sendPhoto", "photo"
+	}
+
+	uploadName := filepath.Base(strings.TrimSpace(item.FileName))
+	if uploadName == "" || uploadName == "." || uploadName == string(filepath.Separator) {
+		uploadName = filepath.Base(item.FilePath)
 	}
 
 	file, err := os.Open(item.FilePath)
@@ -109,13 +114,13 @@ func uploadTelegramFile(ctx context.Context, client *http.Client, apiBase, token
 			writeErr = form.WriteField("height", strconv.Itoa(item.Height))
 		}
 		if writeErr == nil {
-			writeErr = writeMultipartFile(form, field, file)
+			writeErr = writeMultipartFile(form, field, file, uploadName)
 		}
 		if writeErr == nil && method == "sendVideo" && item.ThumbnailPath != "" {
 			var thumbnail *os.File
 			thumbnail, writeErr = os.Open(item.ThumbnailPath)
 			if writeErr == nil {
-				writeErr = writeMultipartFile(form, "thumbnail", thumbnail)
+				writeErr = writeMultipartFile(form, "thumbnail", thumbnail, filepath.Base(thumbnail.Name()))
 				if closeErr := thumbnail.Close(); writeErr == nil {
 					writeErr = closeErr
 				}
@@ -176,8 +181,12 @@ func uploadTelegramFile(ctx context.Context, client *http.Client, apiBase, token
 	return result.Result.MessageID, nil
 }
 
-func writeMultipartFile(form *multipart.Writer, field string, file *os.File) error {
-	part, err := form.CreateFormFile(field, filepath.Base(file.Name()))
+func writeMultipartFile(form *multipart.Writer, field string, file *os.File, displayName string) error {
+	name := filepath.Base(strings.TrimSpace(displayName))
+	if name == "" || name == "." || name == string(filepath.Separator) {
+		name = filepath.Base(file.Name())
+	}
+	part, err := form.CreateFormFile(field, name)
 	if err != nil {
 		return err
 	}

@@ -97,12 +97,21 @@ func (e *Engine) SubscribeProgress() (chan domain.TaskProgress, func()) {
 		close(ch)
 	}
 
-	// Send immediate snapshot if a task exists
+	// Build immediate snapshot before sending so we never block while holding e.mu.RLock.
 	e.mu.RLock()
+	var snapshot *domain.TaskProgress
 	if e.currentTask != nil {
-		ch <- e.buildProgressLocked(e.currentTask)
+		prog := e.buildProgressLocked(e.currentTask)
+		snapshot = &prog
 	}
 	e.mu.RUnlock()
+
+	if snapshot != nil {
+		select {
+		case ch <- *snapshot:
+		default:
+		}
+	}
 
 	return ch, unsubscribe
 }
@@ -210,10 +219,10 @@ func (e *Engine) ResumeTask() error {
 	return nil
 }
 
-// CancelTask cancels the active upload task.
+// CancelTask cancels the active upload task (running or paused).
 func (e *Engine) CancelTask() error {
 	e.mu.Lock()
-	if e.currentTask == nil {
+	if e.currentTask == nil || (e.currentTask.status != domain.StatusRunning && e.currentTask.status != domain.StatusPaused) {
 		e.mu.Unlock()
 		return fmt.Errorf("no active task to cancel")
 	}
@@ -320,10 +329,17 @@ func (e *Engine) runWorker(ctx context.Context, task *activeTask) {
 
 		task.itemsMu.Lock()
 		if err != nil {
-			item.Status = domain.FileFailed
-			item.ErrorMsg = err.Error()
-			task.failed.Add(1)
-			e.logger.Error("file upload failed", "file", item.FileName, "err", err)
+			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				// Task was terminated by user: do not count this file as failed.
+				item.Status = domain.FilePending
+				item.ErrorMsg = "cancelled"
+				e.logger.Info("file upload cancelled", "file", item.FileName)
+			} else {
+				item.Status = domain.FileFailed
+				item.ErrorMsg = err.Error()
+				task.failed.Add(1)
+				e.logger.Error("file upload failed", "file", item.FileName, "err", err)
+			}
 		} else {
 			item.Status = domain.FileCompleted
 			item.TelegramMsgID = msgID
