@@ -147,12 +147,8 @@ func InspectVideoFFmpeg(videoPath string) (durationSec int, width int, height in
 		}
 	}
 
-	if width == 0 {
-		width = 1280
-	}
-	if height == 0 {
-		height = 720
-	}
+	// If ffprobe didn't report dimensions, leave width/height as 0 so Telegram
+	// auto-detects the real aspect ratio (avoids squishing portrait videos into 1280x720).
 
 	// 2. Generate video thumbnail frame in OS temp dir (never pollute source folder)
 	tmpFile, err := os.CreateTemp("", "tg_thumb_*.jpg")

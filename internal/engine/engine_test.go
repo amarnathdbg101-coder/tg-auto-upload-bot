@@ -300,3 +300,21 @@ func TestUploadTelegramFilePreservesOriginalQualityAndFilename(t *testing.T) {
 		})
 	}
 }
+
+func TestSanitizeUploadFileName(t *testing.T) {
+	tests := []struct {
+		raw  string
+		want string
+	}{
+		{raw: `C:\Users\amarn\Downloads\notes.zip`, want: "notes.zip"},
+		{raw: "/storage/emulated/0/Download/lecture 01.mp4", want: "lecture 01.mp4"},
+		{raw: "  photo.png  ", want: "photo.png"},
+		{raw: "", want: ""},
+		{raw: ".", want: ""},
+	}
+	for _, tt := range tests {
+		if got := sanitizeUploadFileName(tt.raw); got != tt.want {
+			t.Errorf("sanitizeUploadFileName(%q) = %q, want %q", tt.raw, got, tt.want)
+		}
+	}
+}

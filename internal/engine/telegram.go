@@ -33,7 +33,11 @@ func (e *floodWaitError) Error() string {
 // UploadSingleFile uploads one file to Telegram with HTTP 429 flood-wait retries.
 // Used by the streaming POST /api/upload/file endpoint for phone-to-VPS uploads.
 func UploadSingleFile(ctx context.Context, token, chatID string, item domain.FileItem, caption string) (int64, error) {
-	for attempt := 1; attempt <= 3; attempt++ {
+	const maxErrorAttempts = 3
+	const maxFloodWaits = 5
+	floodWaits := 0
+
+	for attempt := 1; attempt <= maxErrorAttempts; {
 		msgID, err := uploadTelegramFile(ctx, http.DefaultClient, telegramAPIBase, token, chatID, item, caption)
 		if err == nil {
 			return msgID, nil
@@ -41,6 +45,10 @@ func UploadSingleFile(ctx context.Context, token, chatID string, item domain.Fil
 
 		var fwErr *floodWaitError
 		if errors.As(err, &fwErr) {
+			floodWaits++
+			if floodWaits > maxFloodWaits {
+				return 0, fmt.Errorf("exceeded max Telegram rate-limit retries: %w", err)
+			}
 			waitSec := fwErr.RetryAfter
 			if waitSec <= 0 {
 				waitSec = 30
@@ -54,7 +62,8 @@ func UploadSingleFile(ctx context.Context, token, chatID string, item domain.Fil
 		if ctx.Err() != nil {
 			return 0, ctx.Err()
 		}
-		if attempt < 3 {
+		if attempt < maxErrorAttempts {
+			attempt++
 			if !sleepWithContext(ctx, 3*time.Second) {
 				return 0, ctx.Err()
 			}
@@ -62,7 +71,23 @@ func UploadSingleFile(ctx context.Context, token, chatID string, item domain.Fil
 		}
 		return 0, err
 	}
-	return 0, fmt.Errorf("upload failed after 3 attempts")
+	return 0, fmt.Errorf("upload failed after %d attempts", maxErrorAttempts)
+}
+
+// sanitizeUploadFileName returns only the base file name across both Windows (\)
+// and Unix (/) separators so Telegram always receives the clean real filename.
+func sanitizeUploadFileName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	// Replace backslashes so filepath.Base works properly on Linux VPS for Windows paths.
+	normalized := strings.ReplaceAll(trimmed, "\\", "/")
+	name := filepath.Base(normalized)
+	if name == "." || name == "/" || name == string(filepath.Separator) {
+		return ""
+	}
+	return name
 }
 
 func uploadTelegramFile(ctx context.Context, client *http.Client, apiBase, token, chatID string, item domain.FileItem, caption string) (int64, error) {
@@ -74,9 +99,12 @@ func uploadTelegramFile(ctx context.Context, client *http.Client, apiBase, token
 		method, field = "sendVideo", "video"
 	}
 
-	uploadName := filepath.Base(strings.TrimSpace(item.FileName))
-	if uploadName == "" || uploadName == "." || uploadName == string(filepath.Separator) {
-		uploadName = filepath.Base(item.FilePath)
+	uploadName := sanitizeUploadFileName(item.FileName)
+	if uploadName == "" {
+		uploadName = sanitizeUploadFileName(item.FilePath)
+	}
+	if uploadName == "" {
+		uploadName = "file"
 	}
 
 	file, err := os.Open(item.FilePath)
@@ -182,9 +210,12 @@ func uploadTelegramFile(ctx context.Context, client *http.Client, apiBase, token
 }
 
 func writeMultipartFile(form *multipart.Writer, field string, file *os.File, displayName string) error {
-	name := filepath.Base(strings.TrimSpace(displayName))
-	if name == "" || name == "." || name == string(filepath.Separator) {
-		name = filepath.Base(file.Name())
+	name := sanitizeUploadFileName(displayName)
+	if name == "" {
+		name = sanitizeUploadFileName(file.Name())
+	}
+	if name == "" {
+		name = "file"
 	}
 	part, err := form.CreateFormFile(field, name)
 	if err != nil {

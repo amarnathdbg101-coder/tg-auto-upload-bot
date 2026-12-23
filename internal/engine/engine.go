@@ -159,6 +159,12 @@ func (e *Engine) StartTask(cfg domain.UploadTaskConfig) (domain.TaskProgress, er
 	e.mu.Lock()
 	if e.currentTask != nil && (e.currentTask.status == domain.StatusRunning || e.currentTask.status == domain.StatusPaused) {
 		e.mu.Unlock()
+		// Clean up temp thumbnails generated during scan so /tmp never fills up.
+		for _, item := range items {
+			if item.ThumbnailPath != "" {
+				_ = os.Remove(item.ThumbnailPath)
+			}
+		}
 		return domain.TaskProgress{}, fmt.Errorf("an upload task is already active")
 	}
 
@@ -393,7 +399,11 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 }
 
 func (e *Engine) uploadToTelegramWithRetry(ctx context.Context, task *activeTask, item *domain.FileItem, caption string) (int64, error) {
-	for attempt := 1; attempt <= 3; attempt++ {
+	const maxErrorAttempts = 3
+	const maxFloodWaits = 5
+	floodWaits := 0
+
+	for attempt := 1; attempt <= maxErrorAttempts; {
 		if !task.waitIfPaused(ctx) {
 			return 0, ctx.Err()
 		}
@@ -403,14 +413,19 @@ func (e *Engine) uploadToTelegramWithRetry(ctx context.Context, task *activeTask
 			return msgID, nil
 		}
 
-		// Handle Telegram Bot API HTTP 429 flood-wait with exact retry_after seconds
+		// Handle Telegram Bot API HTTP 429 flood-wait with exact retry_after seconds.
+		// Flood waits have their own cap so they don't eat into normal error retries.
 		var fwErr *floodWaitError
 		if errors.As(err, &fwErr) {
+			floodWaits++
+			if floodWaits > maxFloodWaits {
+				return 0, fmt.Errorf("exceeded max Telegram rate-limit retries: %w", err)
+			}
 			waitSec := fwErr.RetryAfter
 			if waitSec <= 0 {
 				waitSec = 30
 			}
-			e.logger.Warn("telegram rate limit detected, pausing", "wait_sec", waitSec)
+			e.logger.Warn("telegram rate limit detected, pausing", "wait_sec", waitSec, "flood_attempt", floodWaits)
 			if !sleepWithContext(ctx, time.Duration(waitSec)*time.Second) {
 				return 0, ctx.Err()
 			}
@@ -421,7 +436,8 @@ func (e *Engine) uploadToTelegramWithRetry(ctx context.Context, task *activeTask
 			return 0, ctx.Err()
 		}
 
-		if attempt < 3 {
+		if attempt < maxErrorAttempts {
+			attempt++
 			if !sleepWithContext(ctx, 3*time.Second) {
 				return 0, ctx.Err()
 			}
@@ -429,7 +445,7 @@ func (e *Engine) uploadToTelegramWithRetry(ctx context.Context, task *activeTask
 			return 0, err
 		}
 	}
-	return 0, fmt.Errorf("upload failed after 3 attempts")
+	return 0, fmt.Errorf("upload failed after %d attempts", maxErrorAttempts)
 }
 
 func (e *Engine) formatCaption(tmpl string, item *domain.FileItem) string {

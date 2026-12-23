@@ -182,7 +182,12 @@ func (s *Server) handleUploadSingleFile(w http.ResponseWriter, r *http.Request) 
 		name := part.FormName()
 		if name == "file" {
 			if part.FileName() != "" && fileName == "" {
-				fileName = filepath.Base(part.FileName())
+				fileName = sanitizeBaseName(part.FileName())
+			}
+			// If a client sends more than one file part, clean up the previous temp file.
+			if tmpPath != "" {
+				_ = os.Remove(tmpPath)
+				tmpPath = ""
 			}
 			ext := filepath.Ext(fileName)
 			tmpFile, err := os.CreateTemp("", "tg_upload_*"+ext)
@@ -223,7 +228,7 @@ func (s *Server) handleUploadSingleFile(w http.ResponseWriter, r *http.Request) 
 			caption = string(buf)
 		case "file_name":
 			if val != "" {
-				fileName = filepath.Base(val)
+				fileName = sanitizeBaseName(val)
 			}
 		case "file_type":
 			fileType = strings.ToLower(val)
@@ -337,4 +342,18 @@ func (s *Server) handleProgressSSE(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+}
+
+// sanitizeBaseName strips both Unix (/) and Windows (\) directory prefixes so
+// Linux servers never keep a full Windows path as the uploaded filename.
+func sanitizeBaseName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	name := filepath.Base(strings.ReplaceAll(trimmed, "\\", "/"))
+	if name == "." || name == "/" || name == string(filepath.Separator) {
+		return ""
+	}
+	return name
 }
