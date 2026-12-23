@@ -7,17 +7,91 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"telegram_uploader_backend/internal/domain"
 )
 
-const telegramAPIBase = "https://api.telegram.org"
+const (
+	defaultTelegramAPIBase = "https://api.telegram.org"
+	// 4 MB streaming buffer: cuts syscall overhead on large videos while keeping RAM tiny on 1 GB VPS.
+	streamCopyBufferSize = 4 * 1024 * 1024
+)
+
+var (
+	telegramAPIBase    = defaultTelegramAPIBase
+	telegramLocalFiles = false
+
+	// Pooled 4 MB buffers avoid repeated allocations and GC spikes on a 1 GB RAM / 1 CPU VPS.
+	copyBufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, streamCopyBufferSize)
+			return &buf
+		},
+	}
+
+	// Tuned HTTP client reusing keep-alive connections with large socket buffers for max sequential speed.
+	telegramHTTPClient = &http.Client{
+		Transport: &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			MaxIdleConns:          16,
+			MaxIdleConnsPerHost:   16,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			WriteBufferSize:       256 * 1024,
+			ReadBufferSize:        256 * 1024,
+			DisableCompression:    true, // Avoid wasting CPU trying to gzip already-compressed media.
+		},
+	}
+)
+
+// CopyStream copies from src to dst using a pooled 4 MB buffer for high throughput with low RAM usage.
+func CopyStream(dst io.Writer, src io.Reader) (int64, error) {
+	bufPtr := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bufPtr)
+	return io.CopyBuffer(dst, src, *bufPtr)
+}
+
+// SetTelegramAPIBase overrides the Telegram Bot API endpoint.
+// Point this at a self-hosted telegram-bot-api server (e.g. "http://127.0.0.1:8081")
+// to unlock the full 2 GB file upload limit instead of the public 50 MB limit.
+func SetTelegramAPIBase(base string) {
+	trimmed := strings.TrimRight(strings.TrimSpace(base), "/")
+	if trimmed == "" {
+		telegramAPIBase = defaultTelegramAPIBase
+		return
+	}
+	telegramAPIBase = trimmed
+}
+
+// GetTelegramAPIBase returns the active Telegram Bot API base URL.
+func GetTelegramAPIBase() string {
+	return telegramAPIBase
+}
+
+// SetTelegramLocalFiles enables zero-copy file:// URI uploads for a self-hosted
+// telegram-bot-api server running with --local on the same VPS disk.
+func SetTelegramLocalFiles(enabled bool) {
+	telegramLocalFiles = enabled
+}
+
+// GetTelegramLocalFiles reports whether zero-copy local file:// uploads are enabled.
+func GetTelegramLocalFiles() bool {
+	return telegramLocalFiles
+}
 
 // floodWaitError represents a Telegram Bot API HTTP 429 rate-limit error
 // with the exact retry_after duration in seconds.
@@ -38,7 +112,7 @@ func UploadSingleFile(ctx context.Context, token, chatID string, item domain.Fil
 	floodWaits := 0
 
 	for attempt := 1; attempt <= maxErrorAttempts; {
-		msgID, err := uploadTelegramFile(ctx, http.DefaultClient, telegramAPIBase, token, chatID, item, caption)
+		msgID, err := uploadTelegramFile(ctx, telegramHTTPClient, GetTelegramAPIBase(), token, chatID, item, caption)
 		if err == nil {
 			return msgID, nil
 		}
@@ -142,15 +216,36 @@ func uploadTelegramFile(ctx context.Context, client *http.Client, apiBase, token
 			writeErr = form.WriteField("height", strconv.Itoa(item.Height))
 		}
 		if writeErr == nil {
-			writeErr = writeMultipartFile(form, field, file, uploadName)
+			if telegramLocalFiles && apiBase == GetTelegramAPIBase() {
+				// Zero-copy handoff to local telegram-bot-api (--local) using file:// URI.
+				absPath, absErr := filepath.Abs(item.FilePath)
+				if absErr != nil {
+					writeErr = fmt.Errorf("resolve local file path: %w", absErr)
+				} else {
+					fileURL := (&url.URL{Scheme: "file", Path: filepath.ToSlash(absPath)}).String()
+					writeErr = form.WriteField(field, fileURL)
+				}
+			} else {
+				writeErr = writeMultipartFile(form, field, file, uploadName)
+			}
 		}
 		if writeErr == nil && method == "sendVideo" && item.ThumbnailPath != "" {
-			var thumbnail *os.File
-			thumbnail, writeErr = os.Open(item.ThumbnailPath)
-			if writeErr == nil {
-				writeErr = writeMultipartFile(form, "thumbnail", thumbnail, filepath.Base(thumbnail.Name()))
-				if closeErr := thumbnail.Close(); writeErr == nil {
-					writeErr = closeErr
+			if telegramLocalFiles && apiBase == GetTelegramAPIBase() {
+				absThumb, absErr := filepath.Abs(item.ThumbnailPath)
+				if absErr != nil {
+					writeErr = fmt.Errorf("resolve local thumbnail path: %w", absErr)
+				} else {
+					thumbURL := (&url.URL{Scheme: "file", Path: filepath.ToSlash(absThumb)}).String()
+					writeErr = form.WriteField("thumbnail", thumbURL)
+				}
+			} else {
+				var thumbnail *os.File
+				thumbnail, writeErr = os.Open(item.ThumbnailPath)
+				if writeErr == nil {
+					writeErr = writeMultipartFile(form, "thumbnail", thumbnail, filepath.Base(thumbnail.Name()))
+					if closeErr := thumbnail.Close(); writeErr == nil {
+						writeErr = closeErr
+					}
 				}
 			}
 		}
@@ -221,7 +316,7 @@ func writeMultipartFile(form *multipart.Writer, field string, file *os.File, dis
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(part, file); err != nil {
+	if _, err := CopyStream(part, file); err != nil {
 		return fmt.Errorf("copy %s: %w", field, err)
 	}
 	return nil

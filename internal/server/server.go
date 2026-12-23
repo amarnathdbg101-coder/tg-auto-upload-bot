@@ -161,10 +161,12 @@ func (s *Server) handleUploadSingleFile(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	var botToken, channelID, caption, fileName, fileType, tmpPath string
+	var botToken, channelID, caption, fileName, fileType, tmpPath, tmpDir string
 	var fileSize int64
 	defer func() {
-		if tmpPath != "" {
+		if tmpDir != "" {
+			_ = os.RemoveAll(tmpDir)
+		} else if tmpPath != "" {
 			_ = os.Remove(tmpPath)
 		}
 	}()
@@ -184,20 +186,35 @@ func (s *Server) handleUploadSingleFile(w http.ResponseWriter, r *http.Request) 
 			if part.FileName() != "" && fileName == "" {
 				fileName = sanitizeBaseName(part.FileName())
 			}
-			// If a client sends more than one file part, clean up the previous temp file.
-			if tmpPath != "" {
+			// If a client sends more than one file part, clean up the previous temp directory/file.
+			if tmpDir != "" {
+				_ = os.RemoveAll(tmpDir)
+				tmpDir = ""
+				tmpPath = ""
+			} else if tmpPath != "" {
 				_ = os.Remove(tmpPath)
 				tmpPath = ""
 			}
-			ext := filepath.Ext(fileName)
-			tmpFile, err := os.CreateTemp("", "tg_upload_*"+ext)
+			dir, err := os.MkdirTemp("", "tg_up_*")
+			if err != nil {
+				_ = part.Close()
+				httpx.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "create temp upload dir failed: " + err.Error()})
+				return
+			}
+			tmpDir = dir
+			saveName := fileName
+			if saveName == "" {
+				saveName = "upload_file"
+			}
+			tmpPath = filepath.Join(tmpDir, saveName)
+			tmpFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 			if err != nil {
 				_ = part.Close()
 				httpx.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "create temp upload file failed: " + err.Error()})
 				return
 			}
-			tmpPath = tmpFile.Name()
-			written, copyErr := io.Copy(tmpFile, part)
+			// Use pooled 4 MB buffer for max streaming throughput with minimal RAM on 1 GB VPS.
+			written, copyErr := engine.CopyStream(tmpFile, part)
 			closeErr := tmpFile.Close()
 			_ = part.Close()
 			if copyErr != nil {
@@ -250,6 +267,17 @@ func (s *Server) handleUploadSingleFile(w http.ResponseWriter, r *http.Request) 
 
 	if fileType == "" {
 		fileType = inspector.ExtensionToType(filepath.Ext(fileName))
+	}
+
+	// If file_name arrived after the file part, rename the temp file so local file://
+	// handoff (TELEGRAM_LOCAL_FILES=true) also delivers the exact real filename to Telegram.
+	if fileName != "" && tmpDir != "" {
+		desiredPath := filepath.Join(tmpDir, fileName)
+		if desiredPath != tmpPath {
+			if err := os.Rename(tmpPath, desiredPath); err == nil {
+				tmpPath = desiredPath
+			}
+		}
 	}
 
 	item := domain.FileItem{

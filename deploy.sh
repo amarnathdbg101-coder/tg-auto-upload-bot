@@ -11,9 +11,10 @@ elif command -v yum &> /dev/null; then
     yum install -y ffmpeg
 fi
 
-# Build Go binary
+# Build Go binary atomically to avoid "text file busy" while the old server is running
 echo "📦 Building Go binary..."
-go build -o server ./cmd/server
+go build -o server.new ./cmd/server
+mv -f server.new server
 
 # Copy systemd service
 if [ -d "/etc/systemd/system" ]; then

@@ -11,6 +11,9 @@ Restart=always
 RestartSec=5
 Environment=PORT=8090
 Environment=HOST=0.0.0.0
+# Uncomment after telegram-bot-api.service is running (unlocks 2 GB uploads + zero-copy speed):
+# Environment=TELEGRAM_API_BASE=http://127.0.0.1:8081
+# Environment=TELEGRAM_LOCAL_FILES=true
 
 [Install]
 WantedBy=multi-user.target

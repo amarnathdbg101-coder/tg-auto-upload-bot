@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"html"
 	"log/slog"
-	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -408,7 +407,7 @@ func (e *Engine) uploadToTelegramWithRetry(ctx context.Context, task *activeTask
 			return 0, ctx.Err()
 		}
 
-		msgID, err := uploadTelegramFile(ctx, http.DefaultClient, telegramAPIBase, task.cfg.BotToken.Reveal(), task.cfg.ChannelID, *item, caption)
+		msgID, err := uploadTelegramFile(ctx, telegramHTTPClient, GetTelegramAPIBase(), task.cfg.BotToken.Reveal(), task.cfg.ChannelID, *item, caption)
 		if err == nil {
 			return msgID, nil
 		}

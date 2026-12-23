@@ -30,6 +30,8 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	engine.SetTelegramAPIBase(cfg.TelegramAPIBase)
+	engine.SetTelegramLocalFiles(cfg.TelegramLocalFiles)
 	eng := engine.NewEngine(logger)
 	srv := server.NewServer(eng)
 
@@ -69,7 +71,11 @@ func main() {
 	if err != nil {
 		logger.Warn("could not determine network base URLs", "err", err)
 	}
-	logger.Info("Telegram Bulk Uploader Backend started", "base_urls", baseURLs)
+	logger.Info("Telegram Bulk Uploader Backend started",
+		"base_urls", baseURLs,
+		"telegram_api_base", engine.GetTelegramAPIBase(),
+		"telegram_local_files", engine.GetTelegramLocalFiles(),
+	)
 
 	go func() {
 		if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
