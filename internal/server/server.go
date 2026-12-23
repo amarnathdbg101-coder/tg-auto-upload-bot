@@ -19,12 +19,23 @@ import (
 
 // Server handles REST and SSE endpoints for Flutter App.
 type Server struct {
-	eng *engine.Engine
+	eng      *engine.Engine
+	pipeline *engine.UploadPipeline
 }
 
 // NewServer creates a new Server instance.
 func NewServer(eng *engine.Engine) *Server {
-	return &Server{eng: eng}
+	return &Server{
+		eng:      eng,
+		pipeline: engine.NewUploadPipeline(nil, 4),
+	}
+}
+
+// SetPipeline replaces the default FIFO upload pipeline (useful for graceful shutdown in main).
+func (s *Server) SetPipeline(p *engine.UploadPipeline) {
+	if p != nil {
+		s.pipeline = p
+	}
 }
 
 // RegisterRoutes registers endpoints on mux.
@@ -34,10 +45,15 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/files/scan", s.handleScanFiles)
 	mux.HandleFunc("POST /api/upload/start", s.handleStartUpload)
 	mux.HandleFunc("POST /api/upload/file", s.handleUploadSingleFile)
+	mux.HandleFunc("GET /api/upload/pipeline/status", s.handlePipelineStatus)
 	mux.HandleFunc("POST /api/upload/pause", s.handlePauseUpload)
 	mux.HandleFunc("POST /api/upload/resume", s.handleResumeUpload)
 	mux.HandleFunc("POST /api/upload/cancel", s.handleCancelUpload)
 	mux.HandleFunc("GET /api/upload/progress", s.handleProgressSSE)
+}
+
+func (s *Server) handlePipelineStatus(w http.ResponseWriter, _ *http.Request) {
+	httpx.WriteJSON(w, http.StatusOK, s.pipeline.Status())
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -161,7 +177,7 @@ func (s *Server) handleUploadSingleFile(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	var botToken, channelID, caption, fileName, fileType, tmpPath, tmpDir string
+	var botToken, channelID, caption, fileName, fileType, asyncFlag, tmpPath, tmpDir string
 	var fileSize int64
 	defer func() {
 		if tmpDir != "" {
@@ -249,6 +265,8 @@ func (s *Server) handleUploadSingleFile(w http.ResponseWriter, r *http.Request) 
 			}
 		case "file_type":
 			fileType = strings.ToLower(val)
+		case "async":
+			asyncFlag = strings.ToLower(val)
 		}
 	}
 
@@ -285,6 +303,35 @@ func (s *Server) handleUploadSingleFile(w http.ResponseWriter, r *http.Request) 
 		FileName:  fileName,
 		FileType:  fileType,
 		SizeBytes: fileSize,
+	}
+
+	useAsyncPipeline := r.URL.Query().Get("async") == "1" || asyncFlag == "1" || asyncFlag == "true"
+	if useAsyncPipeline && s.pipeline != nil {
+		jobID, queueDepth, err := s.pipeline.Enqueue(r.Context(), engine.PipelineJob{
+			BotToken:  botToken,
+			ChannelID: channelID,
+			Caption:   caption,
+			Item:      item,
+			TmpDir:    tmpDir,
+		})
+		if err != nil {
+			httpx.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+			return
+		}
+		// Ownership of tmpDir/tmpPath transferred to the FIFO worker; prevent defer cleanup here.
+		tmpDir = ""
+		tmpPath = ""
+
+		httpx.WriteJSON(w, http.StatusAccepted, map[string]any{
+			"ok":          true,
+			"queued":      true,
+			"job_id":      jobID,
+			"queue_depth": queueDepth,
+			"file_name":   fileName,
+			"file_type":   fileType,
+			"size_bytes":  fileSize,
+		})
+		return
 	}
 
 	if fileType == "video" {

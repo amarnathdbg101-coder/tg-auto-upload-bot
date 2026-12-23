@@ -33,7 +33,9 @@ func main() {
 	engine.SetTelegramAPIBase(cfg.TelegramAPIBase)
 	engine.SetTelegramLocalFiles(cfg.TelegramLocalFiles)
 	eng := engine.NewEngine(logger)
+	pipeline := engine.NewUploadPipeline(logger, 4)
 	srv := server.NewServer(eng)
+	srv.SetPipeline(pipeline)
 
 	mux := http.NewServeMux()
 	srv.RegisterRoutes(mux)
@@ -59,6 +61,9 @@ func main() {
 	sd := concx.NewShutdown()
 	sd.Register("http_server", func(sCtx context.Context) error {
 		return httpServer.Shutdown(sCtx)
+	})
+	sd.Register("upload_pipeline", func(sCtx context.Context) error {
+		return pipeline.Shutdown(sCtx)
 	})
 
 	listener, err := net.Listen("tcp", httpServer.Addr)
