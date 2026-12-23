@@ -33,7 +33,7 @@ func main() {
 	engine.SetTelegramAPIBase(cfg.TelegramAPIBase)
 	engine.SetTelegramLocalFiles(cfg.TelegramLocalFiles)
 	eng := engine.NewEngine(logger)
-	pipeline := engine.NewUploadPipeline(logger, 4)
+	pipeline := engine.NewUploadPipeline(logger, 8)
 	srv := server.NewServer(eng)
 	srv.SetPipeline(pipeline)
 

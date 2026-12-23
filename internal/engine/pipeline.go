@@ -68,8 +68,8 @@ func NewUploadPipeline(logger *slog.Logger, maxQueue int) *UploadPipeline {
 		logger = slog.Default()
 	}
 	if maxQueue <= 0 {
-		// Small bounded queue protects a 1 GB RAM / 1 CPU VPS disk from unbounded buildup.
-		maxQueue = 4
+		// Bounded FIFO queue keeps bursts (e.g. PDFs/images) flowing smoothly while staying safe on 1 GB RAM VPS.
+		maxQueue = 8
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &UploadPipeline{

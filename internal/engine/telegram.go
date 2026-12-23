@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,15 +23,17 @@ import (
 
 const (
 	defaultTelegramAPIBase = "https://api.telegram.org"
-	// 4 MB streaming buffer: cuts syscall overhead on large videos while keeping RAM tiny on 1 GB VPS.
-	streamCopyBufferSize = 4 * 1024 * 1024
+	// 8 MB pooled streaming buffer: halves syscall overhead again while staying <2% of a 1 GB RAM VPS.
+	streamCopyBufferSize = 8 * 1024 * 1024
+	// 512 KB buffered multipart writer reduces unbuffered io.Pipe ping-pong on headers/boundaries.
+	pipeWriteBufferSize = 512 * 1024
 )
 
 var (
 	telegramAPIBase    = defaultTelegramAPIBase
 	telegramLocalFiles = false
 
-	// Pooled 4 MB buffers avoid repeated allocations and GC spikes on a 1 GB RAM / 1 CPU VPS.
+	// Pooled 8 MB buffers avoid repeated allocations and GC spikes on a 1 GB RAM / 1 CPU VPS.
 	copyBufPool = sync.Pool{
 		New: func() any {
 			buf := make([]byte, streamCopyBufferSize)
@@ -51,8 +54,8 @@ var (
 			IdleConnTimeout:       90 * time.Second,
 			TLSHandshakeTimeout:   15 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
-			WriteBufferSize:       256 * 1024,
-			ReadBufferSize:        256 * 1024,
+			WriteBufferSize:       1024 * 1024, // 1 MB socket write buffer for full-pipe uploads
+			ReadBufferSize:        512 * 1024,
 			DisableCompression:    true, // Avoid wasting CPU trying to gzip already-compressed media.
 		},
 	}
@@ -181,14 +184,20 @@ func uploadTelegramFile(ctx context.Context, client *http.Client, apiBase, token
 		uploadName = "file"
 	}
 
-	file, err := os.Open(item.FilePath)
-	if err != nil {
-		return 0, fmt.Errorf("open upload file: %w", err)
+	useLocalFile := telegramLocalFiles && apiBase == GetTelegramAPIBase()
+	var file *os.File
+	if !useLocalFile {
+		var err error
+		file, err = os.Open(item.FilePath)
+		if err != nil {
+			return 0, fmt.Errorf("open upload file: %w", err)
+		}
+		defer file.Close()
 	}
-	defer file.Close()
 
 	reader, writer := io.Pipe()
-	form := multipart.NewWriter(writer)
+	bufferedWriter := bufio.NewWriterSize(writer, pipeWriteBufferSize)
+	form := multipart.NewWriter(bufferedWriter)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(apiBase, "/")+"/bot"+token+"/"+method, reader)
 	if err != nil {
 		_ = reader.Close()
@@ -216,7 +225,7 @@ func uploadTelegramFile(ctx context.Context, client *http.Client, apiBase, token
 			writeErr = form.WriteField("height", strconv.Itoa(item.Height))
 		}
 		if writeErr == nil {
-			if telegramLocalFiles && apiBase == GetTelegramAPIBase() {
+			if useLocalFile {
 				// Zero-copy handoff to local telegram-bot-api (--local) using file:// URI.
 				absPath, absErr := filepath.Abs(item.FilePath)
 				if absErr != nil {
@@ -230,7 +239,7 @@ func uploadTelegramFile(ctx context.Context, client *http.Client, apiBase, token
 			}
 		}
 		if writeErr == nil && method == "sendVideo" && item.ThumbnailPath != "" {
-			if telegramLocalFiles && apiBase == GetTelegramAPIBase() {
+			if useLocalFile {
 				absThumb, absErr := filepath.Abs(item.ThumbnailPath)
 				if absErr != nil {
 					writeErr = fmt.Errorf("resolve local thumbnail path: %w", absErr)
@@ -251,6 +260,9 @@ func uploadTelegramFile(ctx context.Context, client *http.Client, apiBase, token
 		}
 		if closeErr := form.Close(); writeErr == nil {
 			writeErr = closeErr
+		}
+		if flushErr := bufferedWriter.Flush(); writeErr == nil {
+			writeErr = flushErr
 		}
 		_ = writer.CloseWithError(writeErr)
 		writeDone <- writeErr
